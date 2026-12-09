@@ -1,7 +1,9 @@
 import {
   FileSystemAdapter,
+  App,
   Menu,
   MenuItem,
+  Modal,
   Notice,
   Plugin,
   PluginSettingTab,
@@ -23,6 +25,7 @@ type CopyFormat = keyof typeof FORMATS;
 interface CopierSettings {
   defaultFormat: CopyFormat;
   showNotice: boolean;
+  confirmRename: boolean;
   visibleFormats: Record<CopyFormat, boolean>;
 }
 
@@ -31,13 +34,38 @@ interface SelectedFile {
   path: string;
 }
 
+interface PlannedRename {
+  file: TFile;
+  from: string;
+  to: string;
+}
+
 const FORMAT_ORDER: CopyFormat[] = ["wiki", "relative", "absolute", "filename"];
 const DEFAULT_SETTINGS: CopierSettings = {
   defaultFormat: "wiki",
   showNotice: true,
+  confirmRename: true,
   visibleFormats: { wiki: true, relative: true, absolute: true, filename: true },
 };
 const MENU_SECTION = "multi-file-link-copier";
+
+// Characters that break Wikilink syntax, and the replacement used when renaming.
+const WIKI_UNSAFE = /[#^|\[\]]/;
+const WIKI_REPLACEMENTS: Record<string, string> = {
+  "[": "(",
+  "]": ")",
+  "#": "＃",
+  "^": "＾",
+  "|": "｜",
+};
+
+function wikiSafeName(name: string): string {
+  return name.replace(/[#^|\[\]]/g, (char) => WIKI_REPLACEMENTS[char] ?? "_");
+}
+
+function joinPath(folder: string, name: string): string {
+  return folder === "" || folder === "/" ? name : `${folder}/${name}`;
+}
 
 function isCopyFormat(value: unknown): value is CopyFormat {
   return FORMAT_ORDER.some((format) => format === value);
@@ -58,6 +86,9 @@ function readSettings(data: unknown): CopierSettings {
     showNotice: typeof saved?.showNotice === "boolean"
       ? saved.showNotice
       : DEFAULT_SETTINGS.showNotice,
+    confirmRename: typeof saved?.confirmRename === "boolean"
+      ? saved.confirmRename
+      : DEFAULT_SETTINGS.confirmRename,
     visibleFormats,
   };
 }
@@ -174,6 +205,12 @@ export default class MultiFileLinkCopier extends Plugin {
     }
 
     try {
+      if (format === "wiki") {
+        const renamed = await this.renameForWiki(selection);
+        if (!renamed) return;
+        selection = renamed;
+      }
+
       const stats = await Promise.all(selection.map(({ path }) => vault.adapter.stat(path)));
       if (stats.some((stat) => stat?.type !== "file") || !selection.every(isCurrentFile)) {
         new Notice("選択ファイルが見つからないか、ファイルの種類が変わりました。");
@@ -198,6 +235,49 @@ export default class MultiFileLinkCopier extends Plugin {
       const message = error instanceof Error ? error.message : "原因を特定できませんでした。";
       new Notice(`コピーできませんでした。 ${message}`);
     }
+  }
+
+  /**
+   * Renames files whose names cannot appear in a Wikilink.
+   * Returns the updated selection, or null when the user cancelled.
+   */
+  private async renameForWiki(selection: SelectedFile[]): Promise<SelectedFile[] | null> {
+    const { vault, fileManager } = this.app;
+    const taken = new Set(vault.getAllLoadedFiles().map((entry) => entry.path.toLowerCase()));
+    const plans: PlannedRename[] = [];
+    for (const { file } of selection) {
+      if (!WIKI_UNSAFE.test(file.name) || plans.some((plan) => plan.file === file)) continue;
+      const folder = file.parent?.path ?? "";
+      const safeBase = wikiSafeName(file.basename);
+      const ext = file.extension ? `.${file.extension}` : "";
+      let to = joinPath(folder, `${safeBase}${ext}`);
+      for (let n = 2; taken.has(to.toLowerCase()); n++) {
+        to = joinPath(folder, `${safeBase} ${n}${ext}`);
+      }
+      taken.add(to.toLowerCase());
+      plans.push({ file, from: file.path, to });
+    }
+    if (plans.length === 0) return selection;
+
+    if (this.settings.confirmRename && !(await confirmRenames(this.app, plans))) {
+      return null;
+    }
+
+    let done = 0;
+    for (const plan of plans) {
+      if (vault.getFileByPath(plan.from) !== plan.file || vault.getAbstractFileByPath(plan.to)) {
+        throw new Error(`ファイル名を変更できませんでした（${plan.file.name}）。選択し直してください。`);
+      }
+      try {
+        await fileManager.renameFile(plan.file, plan.to);
+      } catch {
+        const note = done > 0 ? `${done}件は変更済みです。` : "";
+        throw new Error(`ファイル名を変更できませんでした（${plan.file.name}）。${note}`);
+      }
+      done++;
+    }
+    new Notice(`Wikiリンクで扱えるようにファイル名を変更しました（${done}件）`);
+    return selection.map(({ file }) => ({ file, path: file.path }));
   }
 
   private formatLines(selection: SelectedFile[], format: CopyFormat): string[] {
@@ -232,7 +312,7 @@ export default class MultiFileLinkCopier extends Plugin {
       const shortIsUnique = nameCounts.get(file.name.toLowerCase()) === 1
         && !(isMarkdown && shortName.includes(".") && nameCounts.has(shortName));
 
-      if (/[#|\[\]\r\n]/.test(path)) {
+      if (/[\r\n]/.test(path) || WIKI_UNSAFE.test(file.name)) {
         throw new Error(`Wikiリンクで扱えない記号が含まれています（${file.name}）。`);
       }
       if (shortIsUnique && label === label.trim()
@@ -243,12 +323,63 @@ export default class MultiFileLinkCopier extends Plugin {
       const linkPath = isMarkdown ? path.slice(0, -3) : path;
       // An explicit root path disambiguates a root file from nested namesakes.
       const target = linkPath.includes("/") ? linkPath : `/${linkPath}`;
+      if (WIKI_UNSAFE.test(target)) {
+        throw new Error(`フォルダ名にWikiリンクで扱えない記号が含まれています（${path}）。`);
+      }
       if (target !== target.trim() || metadataCache.getFirstLinkpathDest(target, "") !== file) {
         throw new Error(`Wikiリンクの参照先を特定できませんでした（${file.name}）。`);
       }
       // No alias: the link text is the file name (with folders only when needed).
       return `[[${target}]]`;
     });
+  }
+}
+
+function confirmRenames(app: App, plans: PlannedRename[]): Promise<boolean> {
+  return new Promise((resolve) => {
+    new RenameConfirmModal(app, plans, resolve).open();
+  });
+}
+
+class RenameConfirmModal extends Modal {
+  private answered = false;
+
+  constructor(
+    app: App,
+    private readonly plans: PlannedRename[],
+    private readonly resolve: (ok: boolean) => void,
+  ) {
+    super(app);
+  }
+
+  onOpen(): void {
+    const { contentEl } = this;
+    this.titleEl.setText("ファイル名を変更してコピーしますか？");
+    contentEl.createEl("p", {
+      text: "Wikiリンクで扱えない記号（[ ] # ^ |）を含むため、次のようにファイル名を変更してからコピーします。"
+        + "このファイルへの既存のリンクは、Obsidianの「内部リンクを自動で更新」の設定に従って更新されます。",
+    });
+    const list = contentEl.createEl("ul");
+    for (const plan of this.plans) {
+      const item = list.createEl("li");
+      item.createDiv({ text: plan.file.name });
+      item.createDiv({ text: `→ ${plan.to.split("/").pop() ?? plan.to}` });
+    }
+    new Setting(contentEl)
+      .addButton((button) => button.setButtonText("キャンセル").onClick(() => this.answer(false)))
+      .addButton((button) => button.setButtonText("変更してコピー").setCta()
+        .onClick(() => this.answer(true)));
+  }
+
+  onClose(): void {
+    this.contentEl.empty();
+    if (!this.answered) this.resolve(false);
+  }
+
+  private answer(ok: boolean): void {
+    this.answered = true;
+    this.resolve(ok);
+    this.close();
   }
 }
 
@@ -275,6 +406,16 @@ class CopierSettingTab extends PluginSettingTab {
       .addToggle((toggle) => {
         toggle.setValue(this.copier.settings.showNotice).onChange((showNotice) => {
           this.copier.updateSettings({ showNotice });
+        });
+      });
+
+    new Setting(this.containerEl)
+      .setName("ファイル名変更前の確認")
+      .setDesc("Wikiリンクで扱えない記号（[ ] # ^ |）を含むファイルをWikiリンクでコピーするとき、"
+        + "ファイル名を変更する前に確認ダイアログを表示します。オフにすると確認せずに変更します。")
+      .addToggle((toggle) => {
+        toggle.setValue(this.copier.settings.confirmRename).onChange((confirmRename) => {
+          this.copier.updateSettings({ confirmRename });
         });
       });
 
