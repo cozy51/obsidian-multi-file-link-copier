@@ -1,6 +1,6 @@
 {
   "name": "multi-file-link-copier",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "private": true,
   "scripts": {
     "typecheck": "tsc --noEmit",
