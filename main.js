@@ -69,6 +69,14 @@ function readSettings(data) {
     visibleFormats
   };
 }
+function moveSectionToTop(menu) {
+  const sections = menu.sections;
+  if (!Array.isArray(sections)) return;
+  const index = sections.indexOf(MENU_SECTION);
+  if (index === 0) return;
+  if (index > 0) sections.splice(index, 1);
+  sections.unshift(MENU_SECTION);
+}
 function addCopyGroup(menu, title, populate) {
   let submenu;
   menu.addItem((item) => {
@@ -132,6 +140,7 @@ var MultiFileLinkCopier = class extends import_obsidian.Plugin {
     const preferred = formats.indexOf(this.settings.defaultFormat);
     if (preferred > 0) formats.unshift(...formats.splice(preferred, 1));
     const count = selection.length === 1 ? "" : `\uFF08${selection.length}\u4EF6\uFF09`;
+    moveSectionToTop(menu);
     if (formats.length === 1) {
       const [format] = formats;
       menu.addItem((item) => {
