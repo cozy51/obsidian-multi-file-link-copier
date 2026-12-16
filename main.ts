@@ -93,6 +93,21 @@ function readSettings(data: unknown): CopierSettings {
   };
 }
 
+/**
+ * Places the plugin's section first in the menu. Obsidian sorts items by the
+ * menu's section order and appends unknown sections at the end, so without this
+ * the copy items appear at the bottom. The order array is not public API; when
+ * it is missing the items keep their default position.
+ */
+function moveSectionToTop(menu: Menu): void {
+  const sections = (menu as Menu & { sections?: unknown }).sections;
+  if (!Array.isArray(sections)) return;
+  const index = sections.indexOf(MENU_SECTION);
+  if (index === 0) return;
+  if (index > 0) sections.splice(index, 1);
+  sections.unshift(MENU_SECTION);
+}
+
 function addCopyGroup(
   menu: Menu,
   title: string,
@@ -169,6 +184,7 @@ export default class MultiFileLinkCopier extends Plugin {
     if (preferred > 0) formats.unshift(...formats.splice(preferred, 1));
 
     const count = selection.length === 1 ? "" : `（${selection.length}件）`;
+    moveSectionToTop(menu);
     if (formats.length === 1) {
       // A single visible format needs no submenu: copy with one click.
       const [format] = formats;
